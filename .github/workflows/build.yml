@@ -1,0 +1,29 @@
+name: build-dylib
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build iOS dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang \
+            -target arm64-apple-ios13.0 \
+            -isysroot "$SDK" \
+            -dynamiclib -fobjc-arc -O2 \
+            -install_name @executable_path/MCBlur.dylib \
+            -framework Foundation -framework Metal -framework QuartzCore -framework UIKit \
+            -o MCBlur.dylib Blur.mm
+          file MCBlur.dylib
+          lipo -info MCBlur.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MCBlur-dylib
+          path: MCBlur.dylib
