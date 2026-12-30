@@ -13,6 +13,9 @@
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
+#import <string.h>
+#import <stdlib.h>
+#import <dispatch/dispatch.h>
 
 // ======== 可调参数 ========
 // 0.0 = 关闭；越大拖影越长越糊。0.30~0.45 比较自然。
