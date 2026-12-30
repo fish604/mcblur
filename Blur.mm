@@ -183,7 +183,7 @@ static IMP MBOriginalIMP(id obj, SEL sel) {
     Class c = object_getClass(obj);
     while (c) {
         NSValue *v = gOrigIMPs[MBKey(c, sel)];
-        if (v) return (IMP)v.pointerValue;
+        if (v) return (IMP)(void *)v.pointerValue;
         c = class_getSuperclass(c);
     }
     return NULL;
@@ -260,7 +260,7 @@ static void MBInstallHooks(void) {
 
             IMP old = method_setImplementation(meth, hooks[s]);
             if (old && old != hooks[s]) {
-                gOrigIMPs[MBKey(cls, sel)] = [NSValue valueWithPointer:old];
+                gOrigIMPs[MBKey(cls, sel)] = [NSValue valueWithPointer:(const void *)old];
                 MBLOG(@"已 hook %s -[%s]", sel_getName(sel), name);
             }
         }
