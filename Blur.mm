@@ -28,7 +28,7 @@
 #import <stdlib.h>
 #import <dispatch/dispatch.h>
 
-static float gBlurAmount = 0.35f;
+static float gBlurAmount = 0.75f;
 static NSString *const kPrefsAmountKey = @"MCBlurAmount";
 
 // ---- live diagnostics (read by the overlay panel) ----
@@ -148,7 +148,7 @@ static BOOL MBIsDepthOrStencil(MTLPixelFormat f) {
     if (cur.width < 32 || cur.height < 32) { gLastReason = @"small"; return; }
     if (MBIsDepthOrStencil(cur.pixelFormat)) { gLastReason = @"depth"; return; }
 
-    if (amount > 0.9f) amount = 0.9f;
+    if (amount > 0.985f) amount = 0.985f;
 
     @synchronized (self) {
         if (![self setupWithDevice:cb.device]) return;
@@ -191,6 +191,8 @@ static BOOL MBIsDepthOrStencil(MTLPixelFormat f) {
 }
 
 @end
+
+static void MBShowDiagAlert(void);   // defined further down
 
 #pragma mark - Pass-through container view
 
@@ -244,6 +246,11 @@ static BOOL MBIsDepthOrStencil(MTLPixelFormat f) {
     [_fab setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     [_fab addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
     [_fab addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragFab:)]];
+    // long-press the round button to re-open the diagnostics popup
+    UILongPressGestureRecognizer *lp =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(longPressDiag:)];
+    lp.minimumPressDuration = 0.8;
+    [_fab addGestureRecognizer:lp];
     [self addSubview:_fab];
 
     _panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 250, 132)];
@@ -270,7 +277,7 @@ static BOOL MBIsDepthOrStencil(MTLPixelFormat f) {
 
     _slider = [[UISlider alloc] initWithFrame:CGRectMake(14, 38, 222, 30)];
     _slider.minimumValue = 0.0f;
-    _slider.maximumValue = 0.9f;
+    _slider.maximumValue = 0.985f;
     _slider.value = gBlurAmount;
     [_slider addTarget:self action:@selector(sliderChanged:) forControlEvents:UIControlEventValueChanged];
     [_panel addSubview:_slider];
@@ -326,6 +333,10 @@ static BOOL MBIsDepthOrStencil(MTLPixelFormat f) {
         [_statusTimer invalidate];
         _statusTimer = nil;
     }
+}
+
+- (void)longPressDiag:(UILongPressGestureRecognizer *)g {
+    if (g.state == UIGestureRecognizerStateBegan) MBShowDiagAlert();
 }
 
 - (void)dragFab:(UIPanGestureRecognizer *)g {
@@ -493,6 +504,77 @@ static void MBHookClassIfImplements(Class cls, SEL sel, IMP hook, const char *na
     }
 }
 
+#pragma mark - Hook: command buffer creation (dynamic class coverage)
+
+static void MBHookOneCommandBufferClass(Class c);
+
+static id mb_queue_commandBuffer(id self, SEL _cmd) {
+    IMP orig = MBOriginalIMP(self, _cmd);
+    id cb = orig ? ((id (*)(id, SEL))orig)(self, _cmd) : nil;
+    if (cb) MBHookOneCommandBufferClass(object_getClass(cb));
+    return cb;
+}
+
+static id mb_queue_commandBufferWithDescriptor(id self, SEL _cmd, id desc) {
+    IMP orig = MBOriginalIMP(self, _cmd);
+    id cb = orig ? ((id (*)(id, SEL, id))orig)(self, _cmd, desc) : nil;
+    if (cb) MBHookOneCommandBufferClass(object_getClass(cb));
+    return cb;
+}
+
+static void MBHookOneCommandBufferClass(Class c) {
+    if (!c) return;
+    const char *n = class_getName(c);
+    MBHookClassIfImplements(c, @selector(presentDrawable:), (IMP)mb_present_1, n);
+    MBHookClassIfImplements(c, @selector(presentDrawable:atTime:), (IMP)mb_present_atTime, n);
+    MBHookClassIfImplements(c, @selector(presentDrawable:afterMinimumDuration:),
+                            (IMP)mb_present_afterDuration, n);
+    MBHookClassIfImplements(c, @selector(commit), (IMP)mb_commit, n);
+}
+
+static void MBInstallQueueHooks(void) {
+    static BOOL done = NO;
+    if (done) return;
+
+    int count = objc_getClassList(NULL, 0);
+    if (count <= 0) return;
+    Class *classes = (Class *)malloc(sizeof(Class) * count);
+    if (!classes) return;
+    objc_getClassList(classes, count);
+
+    for (int i = 0; i < count; i++) {
+        Class cls = classes[i];
+        const char *name = class_getName(cls);
+        if (!name) continue;
+        if (!strstr(name, "CommandQueue")) continue;
+
+        MBHookClassIfImplements(cls, @selector(commandBuffer), (IMP)mb_queue_commandBuffer, name);
+        MBHookClassIfImplements(cls, @selector(commandBufferWithDescriptor:),
+                                (IMP)mb_queue_commandBufferWithDescriptor, name);
+    }
+    free(classes);
+    done = YES;
+}
+
+#pragma mark - Diagnostics popup
+
+static void MBShowDiagAlert(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *win = MBMainWindow();
+        UIViewController *vc = win.rootViewController;
+        if (!vc) return;
+        while (vc.presentedViewController) vc = vc.presentedViewController;
+
+        NSString *msg = [NSString stringWithFormat:@"hook=%d  frame=%lu\nreason=%@  fmt=%@",
+                         gHookCount, gFrameCount, gLastReason, gLastFmt];
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"MCBlur v6"
+                                                                   message:msg
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [vc presentViewController:ac animated:NO completion:nil];
+    });
+}
+
 static void MBInstallHooks(void) {
     static BOOL installed = NO;
     if (installed) return;
@@ -540,18 +622,23 @@ static void MBInit(void) {
         id saved = [[NSUserDefaults standardUserDefaults] objectForKey:kPrefsAmountKey];
         if ([saved isKindOfClass:[NSNumber class]]) {
             float v = [(NSNumber *)saved floatValue];
-            if (v >= 0.0f && v <= 0.9f) gBlurAmount = v;
+            if (v >= 0.0f && v <= 0.985f) gBlurAmount = v;
         }
 
         MBLOG(@"dylib loaded, blur = %.2f", gBlurAmount);
 
         MBInstallHooks();
+        MBInstallQueueHooks();
         MBInstallOverlay();
+        // show the diagnostic popup once, after the game window exists
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(9.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ MBShowDiagAlert(); });
 
-        for (NSNumber *delay in @[ @0.6, @2.0, @5.0 ]) {
+        for (NSNumber *delay in @[ @0.6, @2.0, @5.0, @12.0 ]) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 MBInstallHooks();
+                MBInstallQueueHooks();
                 MBInstallOverlay();
             });
         }
