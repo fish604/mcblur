@@ -1,11 +1,22 @@
 //
-//  MCMotionBlur - iOS 动态模糊（Motion Blur）注入 dylib
-//  原理：Hook CAMetalLayer 的 drawable 呈现时机，在 App 自己的 command buffer 末尾
-//        追加一个 compute pass，把"当前帧"和"上一帧(历史缓冲)"做指数混合，
-//        产生拖影/动态模糊，然后把结果回写进 drawable 纹理并更新历史缓冲。
+//  MCMotionBlur v3 -- iOS motion blur injection dylib (no jailbreak / sideload)
 //
-//  编译：见 README.md（GitHub Actions 云编译，无需 Mac）
-//  注入：用轻松签/全能签等自签工具把本 dylib 注入 IPA 后重签安装
+//  How it works:
+//    1. Hook -[CAMetalLayer nextDrawable] and turn framebufferOnly off, so the
+//       final screen texture can be read back by the GPU.
+//    2. Hook -[MTLCommandBuffer presentDrawable:...] so we can append a compute
+//       pass to the app's own command buffer BEFORE the frame is presented.
+//       out = mix(current, history, k)  -> exponential trail / motion blur
+//    3. Copy the blended result back into the drawable texture and store it as
+//       the new history texture.
+//    4. A separate UIWindow overlay (same process) hosts a draggable button and
+//       a strength slider, so the effect can be tuned live at runtime.
+//
+//  NOTE: this file is intentionally pure ASCII. Chinese UI strings are written
+//  as \\uXXXX escapes so the source never gets mangled by a viewer that assumes
+//  GBK / Latin-1.
+//
+//  Build: GitHub Actions (see README.md) or `bash build.sh` on macOS.
 //
 
 #import <Foundation/Foundation.h>
@@ -17,10 +28,10 @@
 #import <stdlib.h>
 #import <dispatch/dispatch.h>
 
-// ======== 可调参数 ========
-// 0.0 = 关闭；越大拖影越长越糊。0.30~0.45 比较自然。
-static float kBlurAmount = 0.35f;
-// ==========================
+// Default strength (0 ~ 0.9). Slider value is remembered after first change.
+static float gBlurAmount = 0.35f;
+
+static NSString *const kPrefsAmountKey = @"MCBlurAmount";
 
 #define MBLOG(fmt, ...) NSLog(@"[MCBlur] " fmt, ##__VA_ARGS__)
 
@@ -39,7 +50,7 @@ static NSString *const kBlurShaderSource =
      "    dst.write(mix(c, h, k), gid);\n"
      "}\n";
 
-#pragma mark - 核心处理器
+#pragma mark - Core processor
 
 @interface MBBlur : NSObject
 + (instancetype)shared;
@@ -47,12 +58,12 @@ static NSString *const kBlurShaderSource =
 @end
 
 @implementation MBBlur {
-    id<MTLDevice>                _device;
-    id<MTLComputePipelineState>  _pso;
-    id<MTLTexture>               _history;
-    id<MTLTexture>               _scratch;
-    BOOL                         _hasHistory;
-    BOOL                         _disabled;   // 一旦初始化失败就永久关闭，避免每帧报错
+    id<MTLDevice>               _device;
+    id<MTLComputePipelineState> _pso;
+    id<MTLTexture>              _history;
+    id<MTLTexture>              _scratch;
+    BOOL                        _hasHistory;
+    BOOL                        _disabled;
 }
 
 + (instancetype)shared {
@@ -70,18 +81,15 @@ static NSString *const kBlurShaderSource =
     _device = device;
     NSError *err = nil;
     id<MTLLibrary> lib = [_device newLibraryWithSource:kBlurShaderSource options:nil error:&err];
-    if (!lib) {
-        MBLOG(@"shader 编译失败: %@", err);
-        _disabled = YES;
-        return NO;
-    }
+    if (!lib) { MBLOG(@"shader compile failed: %@", err); _disabled = YES; return NO; }
+
     id<MTLFunction> fn = [lib newFunctionWithName:@"mb_blend"];
-    if (!fn) { MBLOG(@"找不到 mb_blend 函数"); _disabled = YES; return NO; }
+    if (!fn) { MBLOG(@"mb_blend not found"); _disabled = YES; return NO; }
 
     _pso = [_device newComputePipelineStateWithFunction:fn error:&err];
-    if (!_pso) { MBLOG(@"pipeline 创建失败: %@", err); _disabled = YES; return NO; }
+    if (!_pso) { MBLOG(@"pipeline failed: %@", err); _disabled = YES; return NO; }
 
-    MBLOG(@"Metal 管线就绪: %@", _device.name);
+    MBLOG(@"metal pipeline ready: %@", _device.name);
     return YES;
 }
 
@@ -97,11 +105,13 @@ static NSString *const kBlurShaderSource =
     d.storageMode = MTLStorageModePrivate;
     _history = [_device newTextureWithDescriptor:d];
     _scratch = [_device newTextureWithDescriptor:d];
-    _hasHistory = NO;   // 尺寸变了，历史失效
+    _hasHistory = NO;
 }
 
 - (void)processCommandBuffer:(id<MTLCommandBuffer>)cb drawable:(id<CAMetalDrawable>)drawable {
-    if (kBlurAmount <= 0.001f) return;
+    float amount = gBlurAmount;
+    if (amount <= 0.001f) return;
+    if (amount > 0.9f) amount = 0.9f;
     if (_disabled) return;
     if (!cb || !drawable) return;
 
@@ -111,22 +121,16 @@ static NSString *const kBlurShaderSource =
     if (cur.width < 32 || cur.height < 32) return;
 
     MTLPixelFormat fmt = cur.pixelFormat;
-    if (fmt != MTLPixelFormatBGRA8Unorm && fmt != MTLPixelFormatBGRA8Unorm_sRGB) {
-        return;   // 只处理最常见的 drawable 格式
-    }
+    if (fmt != MTLPixelFormatBGRA8Unorm && fmt != MTLPixelFormatBGRA8Unorm_sRGB) return;
 
     @synchronized (self) {
         if (![self setupWithDevice:cb.device]) return;
-
         [self ensureTargetsLike:cur];
 
-        id<MTLBlitCommandEncoder> blit;
-
-        // 第一帧（或分辨率刚变化）：只把当前画面存进历史，不做混合
         if (!_hasHistory) {
-            blit = [cb blitCommandEncoder];
-            [blit copyFromTexture:cur toTexture:_history];
-            [blit endEncoding];
+            id<MTLBlitCommandEncoder> blit0 = [cb blitCommandEncoder];
+            [blit0 copyFromTexture:cur toTexture:_history];
+            [blit0 endEncoding];
             _hasHistory = YES;
             return;
         }
@@ -136,19 +140,209 @@ static NSString *const kBlurShaderSource =
         [enc setTexture:cur      atIndex:0];
         [enc setTexture:_history atIndex:1];
         [enc setTexture:_scratch atIndex:2];
-        [enc setBytes:&kBlurAmount length:sizeof(float) atIndex:0];
+        [enc setBytes:&amount length:sizeof(float) atIndex:0];
         [enc dispatchThreadgroups:MTLSizeMake((cur.width + 7) / 8, (cur.height + 7) / 8, 1)
             threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
         [enc endEncoding];
 
-        blit = [cb blitCommandEncoder];
-        [blit copyFromTexture:_scratch toTexture:cur];       // 模糊结果写回屏幕缓冲
-        [blit copyFromTexture:_scratch toTexture:_history];  // 同时成为下一帧的历史
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        [blit copyFromTexture:_scratch toTexture:cur];
+        [blit copyFromTexture:_scratch toTexture:_history];
         [blit endEncoding];
     }
 }
 
 @end
+
+#pragma mark - Overlay UI
+
+// Only touches that land on our own controls are consumed; everything else
+// falls through to the game window below.
+@interface MBPassthroughView : UIView
+@end
+
+@implementation MBPassthroughView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *v = [super hitTest:point withEvent:event];
+    return (v == self) ? nil : v;
+}
+@end
+
+@interface MBOverlayVC : UIViewController
+@end
+
+@implementation MBOverlayVC {
+    UIButton *_fab;
+    UIView   *_panel;
+    UISlider *_slider;
+    UILabel  *_valueLabel;
+    BOOL      _panelShown;
+    CGPoint   _fabCenter;
+    BOOL      _didInitPos;
+}
+
+- (void)loadView {
+    MBPassthroughView *v = [[MBPassthroughView alloc] initWithFrame:CGRectZero];
+    v.backgroundColor = [UIColor clearColor];
+    self.view = v;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+
+    // Floating button: label is "Mo Hu" (blur) written as unicode escapes.
+    _fab = [UIButton buttonWithType:UIButtonTypeCustom];
+    _fab.frame = CGRectMake(0, 0, 46, 46);
+    _fab.layer.cornerRadius = 23;
+    _fab.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.72];
+    _fab.layer.borderWidth = 1.0;
+    _fab.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
+    _fab.titleLabel.font = [UIFont boldSystemFontOfSize:13];
+    [_fab setTitle:@"\u6a21\u7cca" forState:UIControlStateNormal];
+    [_fab setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [_fab addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
+    [_fab addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragFab:)]];
+    [self.view addSubview:_fab];
+
+    // Panel
+    _panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 250, 104)];
+    _panel.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.88];
+    _panel.layer.cornerRadius = 16;
+    _panel.layer.borderWidth = 0.5;
+    _panel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
+    _panel.clipsToBounds = YES;
+    _panel.hidden = YES;
+    [self.view addSubview:_panel];
+
+    // Title: "Dong Tai Mo Hu"
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 12, 120, 18)];
+    title.text = @"\u52a8\u6001\u6a21\u7cca";
+    title.font = [UIFont boldSystemFontOfSize:13];
+    title.textColor = [UIColor whiteColor];
+    [_panel addSubview:title];
+
+    _valueLabel = [[UILabel alloc] initWithFrame:CGRectMake(100, 12, 134, 18)];
+    _valueLabel.textAlignment = NSTextAlignmentRight;
+    _valueLabel.font = [UIFont systemFontOfSize:12];
+    _valueLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.65];
+    [_panel addSubview:_valueLabel];
+
+    _slider = [[UISlider alloc] initWithFrame:CGRectMake(14, 38, 222, 30)];
+    _slider.minimumValue = 0.0f;
+    _slider.maximumValue = 0.9f;
+    _slider.value = gBlurAmount;
+    [_slider addTarget:self action:@selector(sliderChanged:) forControlEvents:UIControlEventValueChanged];
+    [_panel addSubview:_slider];
+
+    // Hint: "0 = off, max = ghost trail"
+    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(16, 74, 218, 14)];
+    hint.text = @"0 = \u5173\u95ed    \u62c9\u6ee1 = \u9b3c\u5f71";
+    hint.font = [UIFont systemFontOfSize:10];
+    hint.textColor = [UIColor colorWithWhite:1.0 alpha:0.42];
+    [_panel addSubview:hint];
+
+    [self refreshValueLabel];
+}
+
+- (void)refreshValueLabel {
+    int pct = (int)(_slider.value * 100.0f + 0.5f);
+    _valueLabel.text = [NSString stringWithFormat:@"\u5f3a\u5ea6 %d%%", pct];
+}
+
+- (void)sliderChanged:(UISlider *)s {
+    float v = s.value;
+    if (v < 0.02f) v = 0.0f;   // far left = fully off
+    gBlurAmount = v;
+    [[NSUserDefaults standardUserDefaults] setFloat:v forKey:kPrefsAmountKey];
+    [self refreshValueLabel];
+}
+
+- (void)togglePanel {
+    _panelShown = !_panelShown;
+    _panel.hidden = !_panelShown;
+    [self layoutOverlay];
+}
+
+- (void)dragFab:(UIPanGestureRecognizer *)g {
+    CGPoint t = [g translationInView:self.view];
+    [g setTranslation:CGPointZero inView:self.view];
+    _fabCenter = CGPointMake(_fabCenter.x + t.x, _fabCenter.y + t.y);
+    [self layoutOverlay];
+}
+
+- (void)layoutOverlay {
+    CGRect b = self.view.bounds;
+    if (b.size.width < 10 || b.size.height < 10) return;
+
+    if (!_didInitPos) {
+        _fabCenter = CGPointMake(b.size.width - 78, 104);
+        _didInitPos = YES;
+    }
+    CGFloat minX = 30, maxX = b.size.width - 30;
+    CGFloat minY = 34, maxY = b.size.height - 34;
+    if (_fabCenter.x < minX) _fabCenter.x = minX;
+    if (_fabCenter.x > maxX) _fabCenter.x = maxX;
+    if (_fabCenter.y < minY) _fabCenter.y = minY;
+    if (_fabCenter.y > maxY) _fabCenter.y = maxY;
+    _fab.center = _fabCenter;
+
+    CGFloat pw = 250, ph = 104;
+    CGFloat px = _fabCenter.x - pw + 23;
+    if (px < 12) px = 12;
+    if (px + pw > b.size.width - 12) px = b.size.width - pw - 12;
+
+    CGFloat py = _fabCenter.y + 34;
+    if (py + ph > b.size.height - 12) py = _fabCenter.y - ph - 34;
+    if (py < 12) py = 12;
+    _panel.frame = CGRectMake(px, py, pw, ph);
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self layoutOverlay];
+}
+
+@end
+
+static UIWindow *gOverlayWin = nil;
+
+static UIWindowScene *MBFindScene(void) {
+    UIWindowScene *fallback = nil;
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)s;
+        if (ws.activationState == UISceneActivationStateForegroundActive) return ws;
+        if (!fallback) fallback = ws;
+    }
+    return fallback;
+}
+
+static void MBInstallOverlay(void) {
+    static int tries = 0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gOverlayWin != nil) return;
+
+        UIWindowScene *scene = MBFindScene();
+        if (!scene) {
+            if (tries++ < 80) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ MBInstallOverlay(); });
+            } else {
+                MBLOG(@"no UIWindowScene, overlay skipped");
+            }
+            return;
+        }
+
+        UIWindow *w = [[UIWindow alloc] initWithWindowScene:scene];
+        w.frame = scene.coordinateSpace.bounds;
+        w.windowLevel = UIWindowLevelAlert + 1.0;
+        w.backgroundColor = [UIColor clearColor];
+        w.rootViewController = [[MBOverlayVC alloc] init];
+        w.hidden = NO;
+        gOverlayWin = w;
+        MBLOG(@"overlay ready");
+    });
+}
 
 #pragma mark - Hook: CAMetalLayer nextDrawable
 
@@ -158,23 +352,19 @@ static NextDrawableFn gOrigNextDrawable = NULL;
 static id mb_nextDrawable(id self, SEL _cmd) {
     @try {
         CAMetalLayer *layer = (CAMetalLayer *)self;
-        // 默认 framebufferOnly=YES 时纹理不能被采样/拷贝，必须关掉才能做后处理
         if ([layer isKindOfClass:[CAMetalLayer class]] && layer.framebufferOnly) {
             layer.framebufferOnly = NO;
-            MBLOG(@"layer.framebufferOnly -> NO (%dx%d fmt=%lu)",
-                  (int)layer.drawableSize.width, (int)layer.drawableSize.height,
-                  (unsigned long)layer.pixelFormat);
         }
-    } @catch (NSException *e) { MBLOG(@"nextDrawable hook 异常: %@", e); }
+    } @catch (NSException *e) { MBLOG(@"nextDrawable exception: %@", e); }
 
     if (!gOrigNextDrawable) return nil;
     return gOrigNextDrawable(self, _cmd);
 }
 
-#pragma mark - Hook: MTLCommandBuffer presentDrawable 系列
+#pragma mark - Hook: MTLCommandBuffer presentDrawable family
 
-// 每个 (类, 选择子) 的原始 IMP
 static NSMutableDictionary<NSString *, NSValue *> *gOrigIMPs = nil;
+
 static NSString *MBKey(Class cls, SEL sel) {
     return [NSString stringWithFormat:@"%s|%s", class_getName(cls), sel_getName(sel)];
 }
@@ -192,7 +382,7 @@ static IMP MBOriginalIMP(id obj, SEL sel) {
 static void mb_present_1(id self, SEL _cmd, id drawable) {
     @try { [[MBBlur shared] processCommandBuffer:(id<MTLCommandBuffer>)self
                                         drawable:(id<CAMetalDrawable>)drawable]; }
-    @catch (NSException *e) { MBLOG(@"present 处理异常: %@", e); }
+    @catch (NSException *e) { MBLOG(@"present exception: %@", e); }
     IMP orig = MBOriginalIMP(self, _cmd);
     if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, drawable);
 }
@@ -200,7 +390,7 @@ static void mb_present_1(id self, SEL _cmd, id drawable) {
 static void mb_present_atTime(id self, SEL _cmd, id drawable, double t) {
     @try { [[MBBlur shared] processCommandBuffer:(id<MTLCommandBuffer>)self
                                         drawable:(id<CAMetalDrawable>)drawable]; }
-    @catch (NSException *e) { MBLOG(@"presentAtTime 异常: %@", e); }
+    @catch (NSException *e) { MBLOG(@"presentAtTime exception: %@", e); }
     IMP orig = MBOriginalIMP(self, _cmd);
     if (orig) ((void (*)(id, SEL, id, double))orig)(self, _cmd, drawable, t);
 }
@@ -208,7 +398,7 @@ static void mb_present_atTime(id self, SEL _cmd, id drawable, double t) {
 static void mb_present_afterDuration(id self, SEL _cmd, id drawable, double d) {
     @try { [[MBBlur shared] processCommandBuffer:(id<MTLCommandBuffer>)self
                                         drawable:(id<CAMetalDrawable>)drawable]; }
-    @catch (NSException *e) { MBLOG(@"presentAfterDuration 异常: %@", e); }
+    @catch (NSException *e) { MBLOG(@"presentAfterDuration exception: %@", e); }
     IMP orig = MBOriginalIMP(self, _cmd);
     if (orig) ((void (*)(id, SEL, id, double))orig)(self, _cmd, drawable, d);
 }
@@ -217,15 +407,13 @@ static void MBInstallHooks(void) {
     static BOOL installed = NO;
     if (installed) return;
 
-    // 1) CAMetalLayer nextDrawable
     Method m = class_getInstanceMethod([CAMetalLayer class], @selector(nextDrawable));
     if (m && !gOrigNextDrawable) {
         gOrigNextDrawable = (NextDrawableFn)method_getImplementation(m);
         method_setImplementation(m, (IMP)mb_nextDrawable);
-        MBLOG(@"已 hook -[CAMetalLayer nextDrawable]");
+        MBLOG(@"hooked -[CAMetalLayer nextDrawable]");
     }
 
-    // 2) 找出所有实现了 presentDrawable* 的私有 command buffer 类并换实现
     if (!gOrigIMPs) gOrigIMPs = [NSMutableDictionary dictionary];
 
     int count = objc_getClassList(NULL, 0);
@@ -243,14 +431,13 @@ static void MBInstallHooks(void) {
         Class cls = classes[i];
         const char *name = class_getName(cls);
         if (!name) continue;
-        if (!strstr(name, "CommandBuffer")) continue;   // 只看 command buffer 相关类
+        if (!strstr(name, "CommandBuffer")) continue;
 
         for (int s = 0; s < 3; s++) {
             SEL sel = sels[s];
             Method meth = class_getInstanceMethod(cls, sel);
             if (!meth) continue;
 
-            // 跳过"继承来的方法"，只处理真正实现它的类
             Class super = class_getSuperclass(cls);
             if (super) {
                 Method sm = class_getInstanceMethod(super, sel);
@@ -261,7 +448,7 @@ static void MBInstallHooks(void) {
             IMP old = method_setImplementation(meth, hooks[s]);
             if (old && old != hooks[s]) {
                 gOrigIMPs[MBKey(cls, sel)] = [NSValue valueWithPointer:(const void *)old];
-                MBLOG(@"已 hook %s -[%s]", sel_getName(sel), name);
+                MBLOG(@"hooked %s -[%s]", sel_getName(sel), name);
             }
         }
     }
@@ -270,15 +457,22 @@ static void MBInstallHooks(void) {
     if (gOrigIMPs.count > 0) installed = YES;
 }
 
-#pragma mark - 入口
+#pragma mark - Entry
 
 __attribute__((constructor))
 static void MBInit(void) {
     @autoreleasepool {
-        MBLOG(@"dylib 已加载，模糊强度 = %.2f", kBlurAmount);
-        MBInstallHooks();
+        id saved = [[NSUserDefaults standardUserDefaults] objectForKey:kPrefsAmountKey];
+        if ([saved isKindOfClass:[NSNumber class]]) {
+            float v = [(NSNumber *)saved floatValue];
+            if (v >= 0.0f && v <= 0.9f) gBlurAmount = v;
+        }
 
-        // 部分 App 的 Metal 私有类晚于构造期出现，延迟重试几次
+        MBLOG(@"dylib loaded, blur = %.2f", gBlurAmount);
+
+        MBInstallHooks();
+        MBInstallOverlay();
+
         for (NSNumber *delay in @[ @0.4, @1.5, @4.0 ]) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{ MBInstallHooks(); });
