@@ -1,26 +1,22 @@
 //
-//  MCMotionBlur v4 -- iOS motion blur injection dylib (no jailbreak / sideload)
+//  MCMotionBlur v5 -- iOS motion blur injection dylib (no jailbreak / sideload)
 //
-//  What changed in v4:
-//    v3 used its own UIWindow at a high window level. That window sat above the
-//    game and swallowed touch input, so the game's on-screen controls stopped
-//    responding. v4 attaches the floating controls as a plain subview of the
-//    GAME'S OWN window instead. Touches outside our controls are then passed to
-//    the game through normal UIKit subview hit-testing, which is reliable.
+//  Changes in v5:
+//    1. Blending now happens in a -[MTLCommandBuffer commit] hook instead of the
+//       presentDrawable hook. Some engines (RenderDragon included) call
+//       presentDrawable: BEFORE encoding their render passes, so appending work
+//       there got overwritten. At commit time the app has finished encoding, so
+//       our pass is guaranteed to run last.
+//    2. The panel now shows live diagnostics: how many hooks installed, how many
+//       frames blended, and the last skip reason. That tells us immediately why
+//       nothing happens on a given device.
+//    3. Pixel format check relaxed: any color format is blended, depth/stencil
+//       skipped.
 //
-//  How the effect works:
-//    Hook -[CAMetalLayer nextDrawable] -> turn framebufferOnly off so the final
-//    screen texture is readable. Hook -[MTLCommandBuffer presentDrawable:...] ->
-//    append a compute pass to the app's own command buffer before present:
-//        out = mix(current, history, k)   (exponential trail / motion blur)
-//    Then copy the result back into the drawable texture and store it as the new
-//    history texture.
+//  Kept from v4: floating controls are added as a subview of the GAME'S OWN
+//  window (no extra UIWindow), so the game keeps receiving touch input.
 //
-//  NOTE: this file is intentionally pure ASCII. Chinese UI strings are written
-//  as \\uXXXX escapes so the source never gets mangled by a viewer that assumes
-//  GBK / Latin-1.
-//
-//  Build: GitHub Actions (see README.md) or `bash build.sh` on macOS.
+//  NOTE: pure ASCII source; Chinese UI strings use \\uXXXX escapes.
 //
 
 #import <Foundation/Foundation.h>
@@ -32,10 +28,14 @@
 #import <stdlib.h>
 #import <dispatch/dispatch.h>
 
-// Default strength (0 ~ 0.9). Slider value is remembered after first change.
 static float gBlurAmount = 0.35f;
-
 static NSString *const kPrefsAmountKey = @"MCBlurAmount";
+
+// ---- live diagnostics (read by the overlay panel) ----
+static int            gHookCount = 0;
+static unsigned long  gFrameCount = 0;
+static NSString      *gLastReason = @"init";
+static NSString      *gLastFmt = @"-";
 
 #define MBLOG(fmt, ...) NSLog(@"[MCBlur] " fmt, ##__VA_ARGS__)
 
@@ -53,6 +53,34 @@ static NSString *const kBlurShaderSource =
      "    float4 h = hist.read(gid);\n"
      "    dst.write(mix(c, h, k), gid);\n"
      "}\n";
+
+static NSString *MBFormatName(MTLPixelFormat f) {
+    switch ((NSUInteger)f) {
+        case MTLPixelFormatBGRA8Unorm:          return @"BGRA8";
+        case MTLPixelFormatBGRA8Unorm_sRGB:     return @"BGRA8s";
+        case MTLPixelFormatRGBA8Unorm:          return @"RGBA8";
+        case MTLPixelFormatRGBA8Unorm_sRGB:     return @"RGBA8s";
+        case MTLPixelFormatBGRA10_XR:           return @"10bit";
+        case MTLPixelFormatBGRA10_XR_sRGB:      return @"10bits";
+        case MTLPixelFormatRGBA16Float:         return @"16F";
+        case MTLPixelFormatRGB10A2Unorm:        return @"RGB10A2";
+        default:                                return @"other";
+    }
+}
+
+static BOOL MBIsDepthOrStencil(MTLPixelFormat f) {
+    switch ((NSUInteger)f) {
+        case MTLPixelFormatDepth16Unorm:
+        case MTLPixelFormatDepth32Float:
+        case MTLPixelFormatDepth32Float_Stencil8:
+        case MTLPixelFormatStencil8:
+        case MTLPixelFormatX32_Stencil8:
+        case MTLPixelFormatX24_Stencil8:
+            return YES;
+        default:
+            return NO;
+    }
+}
 
 #pragma mark - Core processor
 
@@ -80,18 +108,18 @@ static NSString *const kBlurShaderSource =
 - (BOOL)setupWithDevice:(id<MTLDevice>)device {
     if (_pso) return YES;
     if (_disabled) return NO;
-    if (!device) { _disabled = YES; return NO; }
+    if (!device) { _disabled = YES; gLastReason = @"no-device"; return NO; }
 
     _device = device;
     NSError *err = nil;
     id<MTLLibrary> lib = [_device newLibraryWithSource:kBlurShaderSource options:nil error:&err];
-    if (!lib) { MBLOG(@"shader compile failed: %@", err); _disabled = YES; return NO; }
+    if (!lib) { MBLOG(@"shader compile failed: %@", err); _disabled = YES; gLastReason = @"shader-fail"; return NO; }
 
     id<MTLFunction> fn = [lib newFunctionWithName:@"mb_blend"];
-    if (!fn) { MBLOG(@"mb_blend not found"); _disabled = YES; return NO; }
+    if (!fn) { _disabled = YES; gLastReason = @"no-func"; return NO; }
 
     _pso = [_device newComputePipelineStateWithFunction:fn error:&err];
-    if (!_pso) { MBLOG(@"pipeline failed: %@", err); _disabled = YES; return NO; }
+    if (!_pso) { MBLOG(@"pipeline failed: %@", err); _disabled = YES; gLastReason = @"pipe-fail"; return NO; }
 
     MBLOG(@"metal pipeline ready: %@", _device.name);
     return YES;
@@ -114,45 +142,58 @@ static NSString *const kBlurShaderSource =
 
 - (void)processCommandBuffer:(id<MTLCommandBuffer>)cb drawable:(id<CAMetalDrawable>)drawable {
     float amount = gBlurAmount;
-    if (amount <= 0.001f) return;
-    if (amount > 0.9f) amount = 0.9f;
-    if (_disabled) return;
-    if (!cb || !drawable) return;
+
+    if (!cb || !drawable) { gLastReason = @"no-cb"; return; }
+    if (amount <= 0.001f) { gLastReason = @"off"; return; }
+    if (_disabled) { gLastReason = @"disabled"; return; }
 
     id<MTLTexture> cur = drawable.texture;
-    if (!cur) return;
-    if (cur.sampleCount != 1) return;
-    if (cur.width < 32 || cur.height < 32) return;
+    if (!cur) { gLastReason = @"no-tex"; return; }
+    gLastFmt = MBFormatName(cur.pixelFormat);
 
-    MTLPixelFormat fmt = cur.pixelFormat;
-    if (fmt != MTLPixelFormatBGRA8Unorm && fmt != MTLPixelFormatBGRA8Unorm_sRGB) return;
+    if (cur.sampleCount != 1) { gLastReason = @"msaa"; return; }
+    if (cur.width < 32 || cur.height < 32) { gLastReason = @"small"; return; }
+    if (MBIsDepthOrStencil(cur.pixelFormat)) { gLastReason = @"depth"; return; }
+
+    if (amount > 0.9f) amount = 0.9f;
 
     @synchronized (self) {
         if (![self setupWithDevice:cb.device]) return;
         [self ensureTargetsLike:cur];
 
         if (!_hasHistory) {
-            id<MTLBlitCommandEncoder> blit0 = [cb blitCommandEncoder];
-            [blit0 copyFromTexture:cur toTexture:_history];
-            [blit0 endEncoding];
+            @try {
+                id<MTLBlitCommandEncoder> blit0 = [cb blitCommandEncoder];
+                [blit0 copyFromTexture:cur toTexture:_history];
+                [blit0 endEncoding];
+            } @catch (NSException *e) { gLastReason = @"blit-fail"; return; }
             _hasHistory = YES;
+            gLastReason = @"hist0";
             return;
         }
 
-        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
-        [enc setComputePipelineState:_pso];
-        [enc setTexture:cur      atIndex:0];
-        [enc setTexture:_history atIndex:1];
-        [enc setTexture:_scratch atIndex:2];
-        [enc setBytes:&amount length:sizeof(float) atIndex:0];
-        [enc dispatchThreadgroups:MTLSizeMake((cur.width + 7) / 8, (cur.height + 7) / 8, 1)
-            threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
-        [enc endEncoding];
+        @try {
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setComputePipelineState:_pso];
+            [enc setTexture:cur      atIndex:0];
+            [enc setTexture:_history atIndex:1];
+            [enc setTexture:_scratch atIndex:2];
+            [enc setBytes:&amount length:sizeof(float) atIndex:0];
+            [enc dispatchThreadgroups:MTLSizeMake((cur.width + 7) / 8, (cur.height + 7) / 8, 1)
+                threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            [enc endEncoding];
 
-        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-        [blit copyFromTexture:_scratch toTexture:cur];
-        [blit copyFromTexture:_scratch toTexture:_history];
-        [blit endEncoding];
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromTexture:_scratch toTexture:cur];
+            [blit copyFromTexture:_scratch toTexture:_history];
+            [blit endEncoding];
+        } @catch (NSException *e) {
+            gLastReason = @"enc-fail";
+            return;
+        }
+
+        gFrameCount++;
+        gLastReason = @"ok";
     }
 }
 
@@ -160,8 +201,6 @@ static NSString *const kBlurShaderSource =
 
 #pragma mark - Pass-through container view
 
-// hitTest returns nil when the hit lands on this view itself (not on a child),
-// so touches outside our controls reach the game views underneath.
 @interface MBPassthroughView : UIView
 @end
 
@@ -172,7 +211,7 @@ static NSString *const kBlurShaderSource =
 }
 @end
 
-#pragma mark - Floating controls (plain view, attached to the game window)
+#pragma mark - Floating controls (attached to the game window)
 
 @interface MBOverlayView : MBPassthroughView
 @end
@@ -182,6 +221,8 @@ static NSString *const kBlurShaderSource =
     UIView   *_panel;
     UISlider *_slider;
     UILabel  *_valueLabel;
+    UILabel  *_statusLabel;
+    NSTimer  *_statusTimer;
     BOOL      _panelShown;
     CGPoint   _fabCenter;
     BOOL      _didInitPos;
@@ -198,7 +239,7 @@ static NSString *const kBlurShaderSource =
 }
 
 - (void)buildControls {
-    // Floating button, label is "Mo Hu" (blur) via unicode escapes.
+    // "Mo Hu" (blur)
     _fab = [UIButton buttonWithType:UIButtonTypeCustom];
     _fab.frame = CGRectMake(0, 0, 46, 46);
     _fab.layer.cornerRadius = 23;
@@ -212,8 +253,7 @@ static NSString *const kBlurShaderSource =
     [_fab addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragFab:)]];
     [self addSubview:_fab];
 
-    // Panel
-    _panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 250, 104)];
+    _panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 250, 132)];
     _panel.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.88];
     _panel.layer.cornerRadius = 16;
     _panel.layer.borderWidth = 0.5;
@@ -222,7 +262,7 @@ static NSString *const kBlurShaderSource =
     _panel.hidden = YES;
     [self addSubview:_panel];
 
-    // Title: "Dong Tai Mo Hu"
+    // "Dong Tai Mo Hu"
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 12, 120, 18)];
     title.text = @"\u52a8\u6001\u6a21\u7cca";
     title.font = [UIFont boldSystemFontOfSize:13];
@@ -242,12 +282,19 @@ static NSString *const kBlurShaderSource =
     [_slider addTarget:self action:@selector(sliderChanged:) forControlEvents:UIControlEventValueChanged];
     [_panel addSubview:_slider];
 
-    // Hint: "0 = off, max = ghost trail"
-    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(16, 74, 218, 14)];
+    // "0 = off, max = ghost trail"
+    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectMake(16, 72, 218, 14)];
     hint.text = @"0 = \u5173\u95ed    \u62c9\u6ee1 = \u9b3c\u5f71";
     hint.font = [UIFont systemFontOfSize:10];
     hint.textColor = [UIColor colorWithWhite:1.0 alpha:0.42];
     [_panel addSubview:hint];
+
+    _statusLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 92, 218, 28)];
+    _statusLabel.numberOfLines = 2;
+    _statusLabel.font = [UIFont systemFontOfSize:9];
+    _statusLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
+    _statusLabel.text = @"hook=0 frame=0";
+    [_panel addSubview:_statusLabel];
 
     [self refreshValueLabel];
 }
@@ -257,9 +304,14 @@ static NSString *const kBlurShaderSource =
     _valueLabel.text = [NSString stringWithFormat:@"\u5f3a\u5ea6 %d%%", pct];
 }
 
+- (void)refreshStatus {
+    _statusLabel.text = [NSString stringWithFormat:@"hook=%d frame=%lu  %@ / %@",
+                         gHookCount, gFrameCount, gLastReason, gLastFmt];
+}
+
 - (void)sliderChanged:(UISlider *)s {
     float v = s.value;
-    if (v < 0.02f) v = 0.0f;   // far left = fully off
+    if (v < 0.02f) v = 0.0f;
     gBlurAmount = v;
     [[NSUserDefaults standardUserDefaults] setFloat:v forKey:kPrefsAmountKey];
     [self refreshValueLabel];
@@ -269,6 +321,18 @@ static NSString *const kBlurShaderSource =
     _panelShown = !_panelShown;
     _panel.hidden = !_panelShown;
     [self layoutOverlay];
+
+    if (_panelShown) {
+        [self refreshStatus];
+        _statusTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
+                                                        target:self
+                                                      selector:@selector(refreshStatus)
+                                                      userInfo:nil
+                                                       repeats:YES];
+    } else {
+        [_statusTimer invalidate];
+        _statusTimer = nil;
+    }
 }
 
 - (void)dragFab:(UIPanGestureRecognizer *)g {
@@ -294,7 +358,7 @@ static NSString *const kBlurShaderSource =
     if (_fabCenter.y > maxY) _fabCenter.y = maxY;
     _fab.center = _fabCenter;
 
-    CGFloat pw = 250, ph = 104;
+    CGFloat pw = 250, ph = 132;
     CGFloat px = _fabCenter.x - pw + 23;
     if (px < 12) px = 12;
     if (px + pw > b.size.width - 12) px = b.size.width - pw - 12;
@@ -364,8 +428,9 @@ static id mb_nextDrawable(id self, SEL _cmd) {
     return gOrigNextDrawable(self, _cmd);
 }
 
-#pragma mark - Hook: MTLCommandBuffer presentDrawable family
+#pragma mark - Hooks: record drawable on present, blend on commit
 
+static char kDrawableKey;
 static NSMutableDictionary<NSString *, NSValue *> *gOrigIMPs = nil;
 
 static NSString *MBKey(Class cls, SEL sel) {
@@ -383,27 +448,56 @@ static IMP MBOriginalIMP(id obj, SEL sel) {
 }
 
 static void mb_present_1(id self, SEL _cmd, id drawable) {
-    @try { [[MBBlur shared] processCommandBuffer:(id<MTLCommandBuffer>)self
-                                        drawable:(id<CAMetalDrawable>)drawable]; }
-    @catch (NSException *e) { MBLOG(@"present exception: %@", e); }
+    if (drawable) objc_setAssociatedObject(self, &kDrawableKey, drawable, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     IMP orig = MBOriginalIMP(self, _cmd);
     if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, drawable);
 }
 
 static void mb_present_atTime(id self, SEL _cmd, id drawable, double t) {
-    @try { [[MBBlur shared] processCommandBuffer:(id<MTLCommandBuffer>)self
-                                        drawable:(id<CAMetalDrawable>)drawable]; }
-    @catch (NSException *e) { MBLOG(@"presentAtTime exception: %@", e); }
+    if (drawable) objc_setAssociatedObject(self, &kDrawableKey, drawable, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     IMP orig = MBOriginalIMP(self, _cmd);
     if (orig) ((void (*)(id, SEL, id, double))orig)(self, _cmd, drawable, t);
 }
 
 static void mb_present_afterDuration(id self, SEL _cmd, id drawable, double d) {
-    @try { [[MBBlur shared] processCommandBuffer:(id<MTLCommandBuffer>)self
-                                        drawable:(id<CAMetalDrawable>)drawable]; }
-    @catch (NSException *e) { MBLOG(@"presentAfterDuration exception: %@", e); }
+    if (drawable) objc_setAssociatedObject(self, &kDrawableKey, drawable, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     IMP orig = MBOriginalIMP(self, _cmd);
     if (orig) ((void (*)(id, SEL, id, double))orig)(self, _cmd, drawable, d);
+}
+
+static void mb_commit(id self, SEL _cmd) {
+    id drawable = objc_getAssociatedObject(self, &kDrawableKey);
+    if (drawable) {
+        objc_setAssociatedObject(self, &kDrawableKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        @try {
+            [[MBBlur shared] processCommandBuffer:(id<MTLCommandBuffer>)self
+                                        drawable:(id<CAMetalDrawable>)drawable];
+        } @catch (NSException *e) { gLastReason = @"commit-fail"; }
+    } else {
+        gLastReason = @"no-drawable";
+    }
+
+    IMP orig = MBOriginalIMP(self, _cmd);
+    if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
+}
+
+static void MBHookClassIfImplements(Class cls, SEL sel, IMP hook, const char *name) {
+    Method meth = class_getInstanceMethod(cls, sel);
+    if (!meth) return;
+
+    Class super = class_getSuperclass(cls);
+    if (super) {
+        Method sm = class_getInstanceMethod(super, sel);
+        if (sm && method_getImplementation(sm) == method_getImplementation(meth)) return;
+    }
+    if (gOrigIMPs[MBKey(cls, sel)]) return;
+
+    IMP old = method_setImplementation(meth, hook);
+    if (old && old != hook) {
+        gOrigIMPs[MBKey(cls, sel)] = [NSValue valueWithPointer:(const void *)old];
+        gHookCount++;
+        MBLOG(@"hooked %s -[%s]", sel_getName(sel), name);
+    }
 }
 
 static void MBInstallHooks(void) {
@@ -414,6 +508,7 @@ static void MBInstallHooks(void) {
     if (m && !gOrigNextDrawable) {
         gOrigNextDrawable = (NextDrawableFn)method_getImplementation(m);
         method_setImplementation(m, (IMP)mb_nextDrawable);
+        gHookCount++;
         MBLOG(@"hooked -[CAMetalLayer nextDrawable]");
     }
 
@@ -425,39 +520,23 @@ static void MBInstallHooks(void) {
     if (!classes) return;
     objc_getClassList(classes, count);
 
-    SEL sels[3] = { @selector(presentDrawable:),
-                    @selector(presentDrawable:atTime:),
-                    @selector(presentDrawable:afterMinimumDuration:) };
-    IMP hooks[3] = { (IMP)mb_present_1, (IMP)mb_present_atTime, (IMP)mb_present_afterDuration };
-
     for (int i = 0; i < count; i++) {
         Class cls = classes[i];
         const char *name = class_getName(cls);
         if (!name) continue;
         if (!strstr(name, "CommandBuffer")) continue;
 
-        for (int s = 0; s < 3; s++) {
-            SEL sel = sels[s];
-            Method meth = class_getInstanceMethod(cls, sel);
-            if (!meth) continue;
-
-            Class super = class_getSuperclass(cls);
-            if (super) {
-                Method sm = class_getInstanceMethod(super, sel);
-                if (sm && method_getImplementation(sm) == method_getImplementation(meth)) continue;
-            }
-            if (gOrigIMPs[MBKey(cls, sel)]) continue;
-
-            IMP old = method_setImplementation(meth, hooks[s]);
-            if (old && old != hooks[s]) {
-                gOrigIMPs[MBKey(cls, sel)] = [NSValue valueWithPointer:(const void *)old];
-                MBLOG(@"hooked %s -[%s]", sel_getName(sel), name);
-            }
-        }
+        MBHookClassIfImplements(cls, @selector(presentDrawable:),
+                                (IMP)mb_present_1, name);
+        MBHookClassIfImplements(cls, @selector(presentDrawable:atTime:),
+                                (IMP)mb_present_atTime, name);
+        MBHookClassIfImplements(cls, @selector(presentDrawable:afterMinimumDuration:),
+                                (IMP)mb_present_afterDuration, name);
+        MBHookClassIfImplements(cls, @selector(commit), (IMP)mb_commit, name);
     }
     free(classes);
 
-    if (gOrigIMPs.count > 0) installed = YES;
+    if (gHookCount > 0) installed = YES;
 }
 
 #pragma mark - Entry
