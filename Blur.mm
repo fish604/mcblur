@@ -27,6 +27,8 @@
 #import <string.h>
 #import <stdlib.h>
 #import <dispatch/dispatch.h>
+#import <dlfcn.h>
+#import <OpenGLES/ES2/gl.h>
 
 static float gBlurAmount = 0.75f;
 static NSString *const kPrefsAmountKey = @"MCBlurAmount";
@@ -36,6 +38,8 @@ static int            gHookCount = 0;
 static unsigned long  gFrameCount = 0;
 static NSString      *gLastReason = @"init";
 static NSString      *gLastFmt = @"-";
+static BOOL            gGLFailFlag = NO;
+static unsigned long   gGLFrameTally = 0;
 
 #define MBLOG(fmt, ...) NSLog(@"[MCBlur] " fmt, ##__VA_ARGS__)
 
@@ -565,14 +569,379 @@ static void MBShowDiagAlert(void) {
         if (!vc) return;
         while (vc.presentedViewController) vc = vc.presentedViewController;
 
-        NSString *msg = [NSString stringWithFormat:@"hook=%d  frame=%lu\nreason=%@  fmt=%@",
-                         gHookCount, gFrameCount, gLastReason, gLastFmt];
+        NSString *msg = [NSString stringWithFormat:@"hook=%d  frame=%lu  gl=%lu %@\nreason=%@  fmt=%@",
+                         gHookCount, gFrameCount, gGLFrameTally,
+                         gGLFailFlag ? @"fail" : @"ok", gLastReason, gLastFmt];
         UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"MCBlur v6"
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleAlert];
         [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
         [vc presentViewController:ac animated:NO completion:nil];
     });
+}
+
+#pragma mark - OpenGL ES 2 path (Minecraft 0.16.x and older)
+
+enum {
+    kGL_OK = 0,
+    kGL_FAILED = 1
+};
+
+typedef struct {
+    void (*ActiveTexture)(GLenum);
+    void (*BindTexture)(GLenum, GLuint);
+    void (*GenTextures)(GLsizei, GLuint *);
+    void (*DeleteTextures)(GLsizei, const GLuint *);
+    void (*TexImage2D)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *);
+    void (*TexSubImage2D)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *);
+    void (*CopyTexSubImage2D)(GLenum, GLint, GLint, GLint, GLint, GLint, GLsizei, GLsizei);
+    void (*TexParameteri)(GLenum, GLenum, GLint);
+    void (*GetIntegerv)(GLenum, GLint *);
+    GLenum (*GetError)(void);
+    void (*Enable)(GLenum);
+    void (*Disable)(GLenum);
+    GLboolean (*IsEnabled)(GLenum);
+    void (*BlendFunc)(GLenum, GLenum);
+    void (*Viewport)(GLint, GLint, GLsizei, GLsizei);
+    void (*PixelStorei)(GLenum, GLint);
+    void (*ReadPixels)(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
+    GLuint (*CreateShader)(GLenum);
+    void (*ShaderSource)(GLuint, GLsizei, const GLchar *const *, const GLint *);
+    void (*CompileShader)(GLuint);
+    void (*GetShaderiv)(GLuint, GLenum, GLint *);
+    void (*DeleteShader)(GLuint);
+    GLuint (*CreateProgram)(void);
+    void (*AttachShader)(GLuint, GLuint);
+    void (*LinkProgram)(GLuint);
+    void (*UseProgram)(GLuint);
+    GLint (*GetAttribLocation)(GLuint, const GLchar *);
+    GLint (*GetUniformLocation)(GLuint, const GLchar *);
+    void (*Uniform1i)(GLint, GLint);
+    void (*Uniform1f)(GLint, GLfloat);
+    void (*VertexAttribPointer)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *);
+    void (*EnableVertexAttribArray)(GLuint);
+    void (*DisableVertexAttribArray)(GLuint);
+    void (*DrawArrays)(GLenum, GLint, GLsizei);
+} MBGLFn;
+
+static MBGLFn gl;
+static BOOL glLoaded = NO;
+static BOOL glFailed = NO;
+static BOOL glUseReadPath = NO;
+static BOOL glHasHist = NO;
+static GLuint glCurTex = 0;
+static GLuint glHistTex = 0;
+static GLuint glProg = 0;
+static GLint  glLocPos = -1;
+static GLint  glLocUv = -1;
+static GLint  glLocTex = -1;
+static GLint  glLocK = -1;
+static int    glW = 0;
+static int    glH = 0;
+static unsigned char *glReadBuf = NULL;
+
+
+static BOOL MBGLLoad(void) {
+    if (glLoaded) return YES;
+    if (glFailed) return NO;
+
+    void *h = dlopen("/System/Library/Frameworks/OpenGLES.framework/OpenGLES", RTLD_NOW);
+    if (!h) h = dlopen("libGLESv2.dylib", RTLD_NOW);
+    if (!h) { glFailed = YES; gGLFailFlag = YES; return NO; }
+
+#define MB_GL_LOAD(field, sym) *(void **)(&gl.field) = dlsym(h, sym)
+    MB_GL_LOAD(ActiveTexture, "glActiveTexture");
+    MB_GL_LOAD(BindTexture, "glBindTexture");
+    MB_GL_LOAD(GenTextures, "glGenTextures");
+    MB_GL_LOAD(DeleteTextures, "glDeleteTextures");
+    MB_GL_LOAD(TexImage2D, "glTexImage2D");
+    MB_GL_LOAD(TexSubImage2D, "glTexSubImage2D");
+    MB_GL_LOAD(CopyTexSubImage2D, "glCopyTexSubImage2D");
+    MB_GL_LOAD(TexParameteri, "glTexParameteri");
+    MB_GL_LOAD(GetIntegerv, "glGetIntegerv");
+    MB_GL_LOAD(GetError, "glGetError");
+    MB_GL_LOAD(Enable, "glEnable");
+    MB_GL_LOAD(Disable, "glDisable");
+    MB_GL_LOAD(IsEnabled, "glIsEnabled");
+    MB_GL_LOAD(BlendFunc, "glBlendFunc");
+    MB_GL_LOAD(Viewport, "glViewport");
+    MB_GL_LOAD(PixelStorei, "glPixelStorei");
+    MB_GL_LOAD(ReadPixels, "glReadPixels");
+    MB_GL_LOAD(CreateShader, "glCreateShader");
+    MB_GL_LOAD(ShaderSource, "glShaderSource");
+    MB_GL_LOAD(CompileShader, "glCompileShader");
+    MB_GL_LOAD(GetShaderiv, "glGetShaderiv");
+    MB_GL_LOAD(DeleteShader, "glDeleteShader");
+    MB_GL_LOAD(CreateProgram, "glCreateProgram");
+    MB_GL_LOAD(AttachShader, "glAttachShader");
+    MB_GL_LOAD(LinkProgram, "glLinkProgram");
+    MB_GL_LOAD(UseProgram, "glUseProgram");
+    MB_GL_LOAD(GetAttribLocation, "glGetAttribLocation");
+    MB_GL_LOAD(GetUniformLocation, "glGetUniformLocation");
+    MB_GL_LOAD(Uniform1i, "glUniform1i");
+    MB_GL_LOAD(Uniform1f, "glUniform1f");
+    MB_GL_LOAD(VertexAttribPointer, "glVertexAttribPointer");
+    MB_GL_LOAD(EnableVertexAttribArray, "glEnableVertexAttribArray");
+    MB_GL_LOAD(DisableVertexAttribArray, "glDisableVertexAttribArray");
+    MB_GL_LOAD(DrawArrays, "glDrawArrays");
+#undef MB_GL_LOAD
+
+    if (!gl.GenTextures || !gl.CreateProgram || !gl.DrawArrays || !gl.GetIntegerv) {
+        glFailed = YES;
+        gGLFailFlag = YES;
+        return NO;
+    }
+    glLoaded = YES;
+    MBLOG(@"opengl es entry points loaded");
+    return YES;
+}
+
+static id MBGLClass(void) {
+    return NSClassFromString(@"EAGLContext");
+}
+
+static id MBGLGetCurrentContext(void) {
+    Class ec = (Class)MBGLClass();
+    if (!ec) return nil;
+    SEL s = @selector(currentContext);
+    Method m = class_getClassMethod(ec, s);
+    if (!m) return nil;
+    IMP imp = method_getImplementation(m);
+    return imp ? ((id (*)(id, SEL))imp)((id)ec, s) : nil;
+}
+
+static void MBGLSetCurrentContext(id ctx) {
+    Class ec = (Class)MBGLClass();
+    if (!ec) return;
+    SEL s = @selector(setCurrentContext:);
+    Method m = class_getClassMethod(ec, s);
+    if (!m) return;
+    IMP imp = method_getImplementation(m);
+    if (imp) ((BOOL (*)(id, SEL, id))imp)((id)ec, s, ctx);
+}
+
+static GLuint MBGLCompileShader(GLenum type, const char *src) {
+    GLuint sh = gl.CreateShader(type);
+    if (!sh) return 0;
+    gl.ShaderSource(sh, 1, &src, NULL);
+    gl.CompileShader(sh);
+    GLint ok = 0;
+    gl.GetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        return 0;
+    }
+    return sh;
+}
+
+static BOOL MBGLBuildProgram(void) {
+    static const char *kVS =
+        "attribute vec2 aPos;\n"
+        "attribute vec2 aUv;\n"
+        "varying vec2 vUv;\n"
+        "void main() { vUv = aUv; gl_Position = vec4(aPos, 0.0, 1.0); }\n";
+    static const char *kFS =
+        "precision mediump float;\n"
+        "uniform sampler2D uTex;\n"
+        "uniform float uK;\n"
+        "varying vec2 vUv;\n"
+        "void main() { vec3 c = texture2D(uTex, vUv).rgb; gl_FragColor = vec4(c, uK); }\n";
+
+    GLuint vs = MBGLCompileShader(GL_VERTEX_SHADER, kVS);
+    GLuint fs = MBGLCompileShader(GL_FRAGMENT_SHADER, kFS);
+    if (!vs || !fs) { glFailed = YES; gGLFailFlag = YES; return NO; }
+
+    GLuint prog = gl.CreateProgram();
+    if (!prog) { glFailed = YES; gGLFailFlag = YES; return NO; }
+    gl.AttachShader(prog, vs);
+    gl.AttachShader(prog, fs);
+    gl.LinkProgram(prog);
+
+    glLocPos = gl.GetAttribLocation(prog, "aPos");
+    glLocUv = gl.GetAttribLocation(prog, "aUv");
+    glLocTex = gl.GetUniformLocation(prog, "uTex");
+    glLocK = gl.GetUniformLocation(prog, "uK");
+    if (glLocPos < 0 || glLocUv < 0 || glLocTex < 0 || glLocK < 0) {
+        glFailed = YES;
+        gGLFailFlag = YES;
+        return NO;
+    }
+    glProg = prog;
+    return YES;
+}
+
+static void MBGLEnsureTextures(int w, int h) {
+    if (glCurTex && glW == w && glH == h) return;
+
+    if (glCurTex) {
+        GLuint old[2];
+        old[0] = glCurTex;
+        old[1] = glHistTex;
+        gl.DeleteTextures(2, old);
+        glCurTex = 0;
+        glHistTex = 0;
+    }
+    gl.GenTextures(1, &glCurTex);
+    gl.GenTextures(1, &glHistTex);
+
+    GLuint both[2];
+    both[0] = glCurTex;
+    both[1] = glHistTex;
+    for (int i = 0; i < 2; i++) {
+        gl.BindTexture(GL_TEXTURE_2D, both[i]);
+        gl.TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        gl.TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+
+    glW = w;
+    glH = h;
+    glHasHist = NO;
+}
+
+// Copies the current default framebuffer into tex. Fast path uses
+// glCopyTexSubImage2D; if the driver rejects it we fall back to glReadPixels.
+static void MBGLCopyFramebuffer(GLuint tex, int w, int h) {
+    if (!tex) return;
+    gl.BindTexture(GL_TEXTURE_2D, tex);
+
+    BOOL copied = NO;
+    if (!glUseReadPath) {
+        gl.CopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+        if (gl.GetError() == GL_NO_ERROR) copied = YES;
+        else glUseReadPath = YES;
+    }
+    if (!copied) {
+        if (!glReadBuf) glReadBuf = (unsigned char *)malloc((size_t)w * (size_t)h * 4);
+        if (glReadBuf) {
+            gl.PixelStorei(GL_PACK_ALIGNMENT, 1);
+            gl.ReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, glReadBuf);
+            gl.TexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, glReadBuf);
+        }
+    }
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+}
+
+static void MBGLDrawTrail(float k) {
+    static const GLfloat kPos[8] = { -1.0f, -1.0f, 1.0f, -1.0f, -1.0f, 1.0f, 1.0f, 1.0f };
+    static const GLfloat kUv[8]  = { 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f };
+
+    gl.UseProgram(glProg);
+    gl.ActiveTexture(GL_TEXTURE0);
+    gl.BindTexture(GL_TEXTURE_2D, glHistTex);
+    gl.Uniform1i(glLocTex, 0);
+    gl.Uniform1f(glLocK, k);
+
+    gl.VertexAttribPointer((GLuint)glLocPos, 2, GL_FLOAT, GL_FALSE, 0, kPos);
+    gl.EnableVertexAttribArray((GLuint)glLocPos);
+    gl.VertexAttribPointer((GLuint)glLocUv, 2, GL_FLOAT, GL_FALSE, 0, kUv);
+    gl.EnableVertexAttribArray((GLuint)glLocUv);
+
+    gl.DrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+    gl.DisableVertexAttribArray((GLuint)glLocPos);
+    gl.DisableVertexAttribArray((GLuint)glLocUv);
+    gl.BindTexture(GL_TEXTURE_2D, 0);
+    gl.UseProgram(0);
+}
+
+static BOOL MBGLPresent(id ctx) {
+    if (glFailed) return NO;
+    if (!MBGLLoad()) return NO;
+
+    id cur = MBGLGetCurrentContext();
+    if (cur != ctx) MBGLSetCurrentContext(ctx);
+
+    gl.GetError(); // clear stale error
+    GLint vp[4];
+    vp[0] = 0; vp[1] = 0; vp[2] = 0; vp[3] = 0;
+    gl.GetIntegerv(GL_VIEWPORT, vp);
+    int w = vp[2];
+    int h = vp[3];
+    if (w < 32 || h < 32) { gLastReason = @"gl-small"; return NO; }
+
+    gLastFmt = [NSString stringWithFormat:@"GL %dx%d", w, h];
+
+    if (!glProg && !MBGLBuildProgram()) {
+        gLastReason = @"gl-shader";
+        return NO;
+    }
+    MBGLEnsureTextures(w, h);
+    if (!glCurTex) { glFailed = YES; gLastReason = @"gl-tex"; return NO; }
+
+    MBGLCopyFramebuffer(glCurTex, w, h);
+
+    if (!glHasHist) {
+        MBGLCopyFramebuffer(glHistTex, w, h);
+        glHasHist = YES;
+        gLastReason = @"gl-hist0";
+        return NO;
+    }
+
+    GLboolean wasBlend = gl.IsEnabled(GL_BLEND);
+    GLboolean wasDepth = gl.IsEnabled(GL_DEPTH_TEST);
+    GLboolean wasCull = gl.IsEnabled(GL_CULL_FACE);
+    GLboolean wasScissor = gl.IsEnabled(GL_SCISSOR_TEST);
+
+    gl.Viewport(0, 0, w, h);
+    gl.Enable(GL_BLEND);
+    gl.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    gl.Disable(GL_DEPTH_TEST);
+    gl.Disable(GL_CULL_FACE);
+    gl.Disable(GL_SCISSOR_TEST);
+
+    float k = gBlurAmount;
+    if (k > 0.985f) k = 0.985f;
+    MBGLDrawTrail(k);
+
+    if (!wasBlend) gl.Disable(GL_BLEND);
+    if (wasDepth) gl.Enable(GL_DEPTH_TEST);
+    if (wasCull) gl.Enable(GL_CULL_FACE);
+    if (wasScissor) gl.Enable(GL_SCISSOR_TEST);
+    gl.Viewport(vp[0], vp[1], vp[2], vp[3]);
+
+    MBGLCopyFramebuffer(glHistTex, w, h);
+
+    gGLFrameTally++;
+    gFrameCount++;
+    gLastReason = @"gl-ok";
+    return YES;
+}
+
+static BOOL mb_presentRenderbuffer(id self, SEL _cmd, NSUInteger target) {
+    @try {
+        MBGLPresent(self);
+    } @catch (NSException *e) {
+        gLastReason = @"gl-exc";
+        glFailed = YES;
+        gGLFailFlag = YES;
+    }
+    IMP orig = MBOriginalIMP(self, _cmd);
+    if (!orig) return NO;
+    return ((BOOL (*)(id, SEL, NSUInteger))orig)(self, _cmd, target);
+}
+
+static void MBInstallGLHooks(void) {
+    static BOOL done = NO;
+    if (done) return;
+
+    int count = objc_getClassList(NULL, 0);
+    if (count <= 0) return;
+    Class *classes = (Class *)malloc(sizeof(Class) * count);
+    if (!classes) return;
+    objc_getClassList(classes, count);
+
+    for (int i = 0; i < count; i++) {
+        Class cls = classes[i];
+        const char *name = class_getName(cls);
+        if (!name) continue;
+        if (!strstr(name, "EAGLContext")) continue;
+        MBHookClassIfImplements(cls, @selector(presentRenderbuffer:), (IMP)mb_presentRenderbuffer, name);
+    }
+    free(classes);
+    done = YES;
 }
 
 static void MBInstallHooks(void) {
@@ -629,6 +998,7 @@ static void MBInit(void) {
 
         MBInstallHooks();
         MBInstallQueueHooks();
+        MBInstallGLHooks();
         MBInstallOverlay();
         // show the diagnostic popup once, after the game window exists
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(9.0 * NSEC_PER_SEC)),
@@ -639,6 +1009,7 @@ static void MBInit(void) {
                            dispatch_get_main_queue(), ^{
                 MBInstallHooks();
                 MBInstallQueueHooks();
+                MBInstallGLHooks();
                 MBInstallOverlay();
             });
         }
