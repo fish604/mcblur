@@ -1,16 +1,20 @@
 //
-//  MCMotionBlur v3 -- iOS motion blur injection dylib (no jailbreak / sideload)
+//  MCMotionBlur v4 -- iOS motion blur injection dylib (no jailbreak / sideload)
 //
-//  How it works:
-//    1. Hook -[CAMetalLayer nextDrawable] and turn framebufferOnly off, so the
-//       final screen texture can be read back by the GPU.
-//    2. Hook -[MTLCommandBuffer presentDrawable:...] so we can append a compute
-//       pass to the app's own command buffer BEFORE the frame is presented.
-//       out = mix(current, history, k)  -> exponential trail / motion blur
-//    3. Copy the blended result back into the drawable texture and store it as
-//       the new history texture.
-//    4. A separate UIWindow overlay (same process) hosts a draggable button and
-//       a strength slider, so the effect can be tuned live at runtime.
+//  What changed in v4:
+//    v3 used its own UIWindow at a high window level. That window sat above the
+//    game and swallowed touch input, so the game's on-screen controls stopped
+//    responding. v4 attaches the floating controls as a plain subview of the
+//    GAME'S OWN window instead. Touches outside our controls are then passed to
+//    the game through normal UIKit subview hit-testing, which is reliable.
+//
+//  How the effect works:
+//    Hook -[CAMetalLayer nextDrawable] -> turn framebufferOnly off so the final
+//    screen texture is readable. Hook -[MTLCommandBuffer presentDrawable:...] ->
+//    append a compute pass to the app's own command buffer before present:
+//        out = mix(current, history, k)   (exponential trail / motion blur)
+//    Then copy the result back into the drawable texture and store it as the new
+//    history texture.
 //
 //  NOTE: this file is intentionally pure ASCII. Chinese UI strings are written
 //  as \\uXXXX escapes so the source never gets mangled by a viewer that assumes
@@ -154,10 +158,10 @@ static NSString *const kBlurShaderSource =
 
 @end
 
-#pragma mark - Overlay UI
+#pragma mark - Pass-through container view
 
-// Only touches that land on our own controls are consumed; everything else
-// falls through to the game window below.
+// hitTest returns nil when the hit lands on this view itself (not on a child),
+// so touches outside our controls reach the game views underneath.
 @interface MBPassthroughView : UIView
 @end
 
@@ -168,10 +172,12 @@ static NSString *const kBlurShaderSource =
 }
 @end
 
-@interface MBOverlayVC : UIViewController
+#pragma mark - Floating controls (plain view, attached to the game window)
+
+@interface MBOverlayView : MBPassthroughView
 @end
 
-@implementation MBOverlayVC {
+@implementation MBOverlayView {
     UIButton *_fab;
     UIView   *_panel;
     UISlider *_slider;
@@ -181,16 +187,18 @@ static NSString *const kBlurShaderSource =
     BOOL      _didInitPos;
 }
 
-- (void)loadView {
-    MBPassthroughView *v = [[MBPassthroughView alloc] initWithFrame:CGRectZero];
-    v.backgroundColor = [UIColor clearColor];
-    self.view = v;
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        self.backgroundColor = [UIColor clearColor];
+        [self buildControls];
+    }
+    return self;
 }
 
-- (void)viewDidLoad {
-    [super viewDidLoad];
-
-    // Floating button: label is "Mo Hu" (blur) written as unicode escapes.
+- (void)buildControls {
+    // Floating button, label is "Mo Hu" (blur) via unicode escapes.
     _fab = [UIButton buttonWithType:UIButtonTypeCustom];
     _fab.frame = CGRectMake(0, 0, 46, 46);
     _fab.layer.cornerRadius = 23;
@@ -202,7 +210,7 @@ static NSString *const kBlurShaderSource =
     [_fab setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     [_fab addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
     [_fab addGestureRecognizer:[[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragFab:)]];
-    [self.view addSubview:_fab];
+    [self addSubview:_fab];
 
     // Panel
     _panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 250, 104)];
@@ -212,7 +220,7 @@ static NSString *const kBlurShaderSource =
     _panel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
     _panel.clipsToBounds = YES;
     _panel.hidden = YES;
-    [self.view addSubview:_panel];
+    [self addSubview:_panel];
 
     // Title: "Dong Tai Mo Hu"
     UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 12, 120, 18)];
@@ -264,14 +272,14 @@ static NSString *const kBlurShaderSource =
 }
 
 - (void)dragFab:(UIPanGestureRecognizer *)g {
-    CGPoint t = [g translationInView:self.view];
-    [g setTranslation:CGPointZero inView:self.view];
+    CGPoint t = [g translationInView:self];
+    [g setTranslation:CGPointZero inView:self];
     _fabCenter = CGPointMake(_fabCenter.x + t.x, _fabCenter.y + t.y);
     [self layoutOverlay];
 }
 
 - (void)layoutOverlay {
-    CGRect b = self.view.bounds;
+    CGRect b = self.bounds;
     if (b.size.width < 10 || b.size.height < 10) return;
 
     if (!_didInitPos) {
@@ -297,50 +305,45 @@ static NSString *const kBlurShaderSource =
     _panel.frame = CGRectMake(px, py, pw, ph);
 }
 
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
+- (void)layoutSubviews {
+    [super layoutSubviews];
     [self layoutOverlay];
 }
 
 @end
 
-static UIWindow *gOverlayWin = nil;
+static UIView *gOverlay = nil;
 
-static UIWindowScene *MBFindScene(void) {
-    UIWindowScene *fallback = nil;
-    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
-        if (![s isKindOfClass:[UIWindowScene class]]) continue;
-        UIWindowScene *ws = (UIWindowScene *)s;
-        if (ws.activationState == UISceneActivationStateForegroundActive) return ws;
-        if (!fallback) fallback = ws;
+static UIWindow *MBMainWindow(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    UIWindow *best = nil;
+    for (UIWindow *w in app.windows) {
+        if (w.isKeyWindow) return w;
+        if (!best) best = w;
     }
-    return fallback;
+    return best;
 }
 
 static void MBInstallOverlay(void) {
     static int tries = 0;
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (gOverlayWin != nil) return;
+        if (gOverlay != nil && gOverlay.superview != nil) return;
 
-        UIWindowScene *scene = MBFindScene();
-        if (!scene) {
+        UIWindow *win = MBMainWindow();
+        if (!win) {
             if (tries++ < 80) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{ MBInstallOverlay(); });
             } else {
-                MBLOG(@"no UIWindowScene, overlay skipped");
+                MBLOG(@"no window, overlay skipped");
             }
             return;
         }
 
-        UIWindow *w = [[UIWindow alloc] initWithWindowScene:scene];
-        w.frame = scene.coordinateSpace.bounds;
-        w.windowLevel = UIWindowLevelAlert + 1.0;
-        w.backgroundColor = [UIColor clearColor];
-        w.rootViewController = [[MBOverlayVC alloc] init];
-        w.hidden = NO;
-        gOverlayWin = w;
-        MBLOG(@"overlay ready");
+        MBOverlayView *ov = [[MBOverlayView alloc] initWithFrame:win.bounds];
+        [win addSubview:ov];
+        gOverlay = ov;
+        MBLOG(@"overlay attached, %dx%d", (int)win.bounds.size.width, (int)win.bounds.size.height);
     });
 }
 
@@ -473,9 +476,12 @@ static void MBInit(void) {
         MBInstallHooks();
         MBInstallOverlay();
 
-        for (NSNumber *delay in @[ @0.4, @1.5, @4.0 ]) {
+        for (NSNumber *delay in @[ @0.6, @2.0, @5.0 ]) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ MBInstallHooks(); });
+                           dispatch_get_main_queue(), ^{
+                MBInstallHooks();
+                MBInstallOverlay();
+            });
         }
     }
 }
