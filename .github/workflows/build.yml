@@ -18,7 +18,7 @@ jobs:
             -isysroot "$SDK" \
             -dynamiclib -fobjc-arc -O2 \
             -install_name @executable_path/MCBlur.dylib \
-            -framework Foundation -framework Metal -framework QuartzCore -framework UIKit \
+            -framework Foundation -framework Metal -framework QuartzCore -framework UIKit -framework CoreGraphics \
             -o MCBlur.dylib Blur.mm
           file MCBlur.dylib
           lipo -info MCBlur.dylib
