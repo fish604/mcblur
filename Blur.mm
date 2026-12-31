@@ -54,32 +54,25 @@ static NSString *const kBlurShaderSource =
      "    dst.write(mix(c, h, k), gid);\n"
      "}\n";
 
+// NOTE: raw numeric values are used on purpose. Some MTLPixelFormat enum
+// constants (e.g. X24_Stencil8) are macOS-only and fail to compile for iOS.
 static NSString *MBFormatName(MTLPixelFormat f) {
     switch ((NSUInteger)f) {
-        case MTLPixelFormatBGRA8Unorm:          return @"BGRA8";
-        case MTLPixelFormatBGRA8Unorm_sRGB:     return @"BGRA8s";
-        case MTLPixelFormatRGBA8Unorm:          return @"RGBA8";
-        case MTLPixelFormatRGBA8Unorm_sRGB:     return @"RGBA8s";
-        case MTLPixelFormatBGRA10_XR:           return @"10bit";
-        case MTLPixelFormatBGRA10_XR_sRGB:      return @"10bits";
-        case MTLPixelFormatRGBA16Float:         return @"16F";
-        case MTLPixelFormatRGB10A2Unorm:        return @"RGB10A2";
-        default:                                return @"other";
+        case 70:  return @"RGBA8";
+        case 71:  return @"RGBA8s";
+        case 80:  return @"BGRA8";
+        case 81:  return @"BGRA8s";
+        case 90:  return @"RGB10A2";
+        case 115: return @"RGBA16F";
+        case 552: return @"10bit";
+        default:  return @"other";
     }
 }
 
+// Metal depth/stencil formats all live in the 250..265 raw-value range.
 static BOOL MBIsDepthOrStencil(MTLPixelFormat f) {
-    switch ((NSUInteger)f) {
-        case MTLPixelFormatDepth16Unorm:
-        case MTLPixelFormatDepth32Float:
-        case MTLPixelFormatDepth32Float_Stencil8:
-        case MTLPixelFormatStencil8:
-        case MTLPixelFormatX32_Stencil8:
-        case MTLPixelFormatX24_Stencil8:
-            return YES;
-        default:
-            return NO;
-    }
+    NSUInteger v = (NSUInteger)f;
+    return (v >= 250 && v <= 265);
 }
 
 #pragma mark - Core processor
