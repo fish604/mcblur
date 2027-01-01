@@ -40,6 +40,9 @@ static NSString      *gLastReason = @"init";
 static NSString      *gLastFmt = @"-";
 static BOOL            gGLFailFlag = NO;
 static unsigned long   gGLFrameTally = 0;
+static BOOL            gGlLive = NO;      // GLES path OFF by default
+static BOOL            gGlReset = YES;
+static NSString *const kPrefsGlKey = @"MCBlurGL";
 
 #define MBLOG(fmt, ...) NSLog(@"[MCBlur] " fmt, ##__VA_ARGS__)
 
@@ -221,6 +224,7 @@ static void MBShowDiagAlert(void);   // defined further down
     UISlider *_slider;
     UILabel  *_valueLabel;
     UILabel  *_statusLabel;
+    UISwitch *_glSwitch;
     NSTimer  *_statusTimer;
     BOOL      _panelShown;
     CGPoint   _fabCenter;
@@ -257,7 +261,7 @@ static void MBShowDiagAlert(void);   // defined further down
     [_fab addGestureRecognizer:lp];
     [self addSubview:_fab];
 
-    _panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 250, 132)];
+    _panel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 250, 168)];
     _panel.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.88];
     _panel.layer.cornerRadius = 16;
     _panel.layer.borderWidth = 0.5;
@@ -300,6 +304,19 @@ static void MBShowDiagAlert(void);   // defined further down
     _statusLabel.text = @"hook=0 frame=0";
     [_panel addSubview:_statusLabel];
 
+    // legacy OpenGL ES path toggle (off by default)
+    UILabel *glLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 128, 150, 18)];
+    glLabel.text = @"\u8001\u7248\u517c\u5bb9(GLES)";
+    glLabel.font = [UIFont systemFontOfSize:11];
+    glLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.7];
+    [_panel addSubview:glLabel];
+
+    _glSwitch = [[UISwitch alloc] initWithFrame:CGRectMake(186, 124, 51, 31)];
+    _glSwitch.transform = CGAffineTransformMakeScale(0.72, 0.72);
+    _glSwitch.on = gGlLive;
+    [_glSwitch addTarget:self action:@selector(glSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    [_panel addSubview:_glSwitch];
+
     [self refreshValueLabel];
 }
 
@@ -339,6 +356,12 @@ static void MBShowDiagAlert(void);   // defined further down
     }
 }
 
+- (void)glSwitchChanged:(UISwitch *)sw {
+    gGlLive = sw.on;
+    gGlReset = YES;
+    [[NSUserDefaults standardUserDefaults] setBool:gGlLive forKey:kPrefsGlKey];
+}
+
 - (void)longPressDiag:(UILongPressGestureRecognizer *)g {
     if (g.state == UIGestureRecognizerStateBegan) MBShowDiagAlert();
 }
@@ -366,7 +389,7 @@ static void MBShowDiagAlert(void);   // defined further down
     if (_fabCenter.y > maxY) _fabCenter.y = maxY;
     _fab.center = _fabCenter;
 
-    CGFloat pw = 250, ph = 132;
+    CGFloat pw = 250, ph = 168;
     CGFloat px = _fabCenter.x - pw + 23;
     if (px < 12) px = 12;
     if (px + pw > b.size.width - 12) px = b.size.width - pw - 12;
@@ -864,6 +887,8 @@ static BOOL MBGLPresent(id ctx) {
 
     gLastFmt = [NSString stringWithFormat:@"GL %dx%d", w, h];
 
+    if (gGlReset) { gGlReset = NO; glHasHist = NO; }
+
     if (!glProg && !MBGLBuildProgram()) {
         gLastReason = @"gl-shader";
         return NO;
@@ -911,6 +936,10 @@ static BOOL MBGLPresent(id ctx) {
 }
 
 static BOOL mb_presentRenderbuffer(id self, SEL _cmd, NSUInteger target) {
+    if (!gGlLive) {
+        IMP o = MBOriginalIMP(self, _cmd);
+        return o ? ((BOOL (*)(id, SEL, NSUInteger))o)(self, _cmd, target) : NO;
+    }
     @try {
         MBGLPresent(self);
     } @catch (NSException *e) {
@@ -993,6 +1022,7 @@ static void MBInit(void) {
             float v = [(NSNumber *)saved floatValue];
             if (v >= 0.0f && v <= 0.985f) gBlurAmount = v;
         }
+        gGlLive = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefsGlKey];
 
         MBLOG(@"dylib loaded, blur = %.2f", gBlurAmount);
 
