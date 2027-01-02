@@ -18,6 +18,16 @@
 //
 //  NOTE: pure ASCII source; Chinese UI strings use \\uXXXX escapes.
 //
+//  ===== TEST BUILD (no-hook diagnostic edition) =====
+//  所有 Metal/GLES hook 全部禁用，只保留悬浮球 UI 和诊断弹窗。
+//  用途：区分闪退原因——
+//    本版仍闪退  -> 游戏有反注入/反篡改检测，与 hook 无关
+//    本版不闪退  -> 闪退由 hook 与该游戏引擎冲突导致
+//  诊断弹窗标题为 "MCBlur TEST-nohook"，加载日志带 [MCBlur-TEST] 前缀，注意区分。
+//  还原正式版：把下面 MBInit 里的 #if MB_ENABLE_HOOKS 改为 0 即可。
+//
+#define MB_ENABLE_HOOKS 0
+//
 
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -44,7 +54,7 @@ static BOOL            gGlLive = NO;      // GLES path OFF by default
 static BOOL            gGlReset = YES;
 static NSString *const kPrefsGlKey = @"MCBlurGL";
 
-#define MBLOG(fmt, ...) NSLog(@"[MCBlur] " fmt, ##__VA_ARGS__)
+#define MBLOG(fmt, ...) NSLog(@"[MCBlur-TEST] " fmt, ##__VA_ARGS__)
 
 static NSString *const kBlurShaderSource =
     @"#include <metal_stdlib>\n"
@@ -595,7 +605,7 @@ static void MBShowDiagAlert(void) {
         NSString *msg = [NSString stringWithFormat:@"hook=%d  frame=%lu  gl=%lu %@\nreason=%@  fmt=%@",
                          gHookCount, gFrameCount, gGLFrameTally,
                          gGLFailFlag ? @"fail" : @"ok", gLastReason, gLastFmt];
-        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"MCBlur v6"
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"MCBlur TEST-nohook"
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleAlert];
         [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
@@ -1026,10 +1036,13 @@ static void MBInit(void) {
 
         MBLOG(@"dylib loaded, blur = %.2f", gBlurAmount);
 
+#if MB_ENABLE_HOOKS
         MBInstallHooks();
         MBInstallQueueHooks();
         MBInstallGLHooks();
+#endif
         MBInstallOverlay();
+#if MB_ENABLE_HOOKS
         // show the diagnostic popup once, after the game window exists
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(9.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ MBShowDiagAlert(); });
@@ -1043,5 +1056,14 @@ static void MBInit(void) {
                 MBInstallOverlay();
             });
         }
+#else
+        // 测试版：只重试挂悬浮窗，不装任何 hook，不自动弹窗
+        for (NSNumber *delay in @[ @0.6, @2.0, @5.0, @12.0 ]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                MBInstallOverlay();
+            });
+        }
+#endif
     }
 }
